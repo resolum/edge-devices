@@ -37,7 +37,7 @@ KIND_NOUN = {"DOOR": "la puerta", "WINDOW": "la ventana", "CURTAIN": "la cortina
 KIND_ALIASES = {
     "DOOR": ["puerta", "entrada"],
     "WINDOW": ["ventana"],
-    "CURTAIN": ["cortina"],
+    "CURTAIN": ["cortina", "persiana"],
     "LIGHT": ["luz", "foco", "lámpara", "las luces"],
 }
 KIND_SPECS = {"DOOR": _open_close, "WINDOW": _open_close, "CURTAIN": _open_close, "LIGHT": _on_off}

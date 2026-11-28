@@ -1,8 +1,8 @@
-"""Diálogo de una orden: dictado -> interpretación -> (aclaración) -> confirmación -> ejecución -> resultado.
+"""Diálogo de una orden: dictado -> interpretación -> (aclaración) -> ejecución -> resultado.
 
 Reglas:
-  * Nada se envía al bus sin un "sí" a una pregunta construida EN CÓDIGO a partir de las acciones ya
-    validadas contra el catálogo (no se confía en el texto que escriba el LLM para ejecutar).
+  * Las acciones siempre se validan contra el catálogo antes de enviarlas al bus.
+  * La confirmación de órdenes claras es configurable; las interpretaciones dudosas siempre se confirman.
   * Si el LLM duda y propone una acción, se pregunta "¿Quiere que ...?"; el "sí" cuenta como confirmación.
   * Si falta información, se hace la pregunta aclaratoria del LLM y se vuelve a interpretar (máx. N rondas).
 """
@@ -162,6 +162,9 @@ class Dialog:
                 if not self.bus.connected:
                     await say(P_BUS_DOWN)
                     return Outcome.ERROR
+                if not self.cfg.confirm_commands:
+                    log.info("[%s] orden interpretada: ejecución directa sin confirmación", self.node_id)
+                    return await self._execute(interp.actions)
                 what = self.catalog.describe(interp.actions)
                 if interp.status == "ok":
                     ans = await self._ask(f"¿Quiere que {what}?")
@@ -196,6 +199,9 @@ class Dialog:
                 continue
 
             # clarify sin acción o unknown: pregunta abierta
+            if not self.cfg.interactive_clarifications:
+                log.info("[%s] orden ambigua descartada sin abrir aclaración", self.node_id)
+                return Outcome.NOT_UNDERSTOOD
             rounds += 1
             if rounds > self.cfg.max_clarifications:
                 await say(P_NOT_UNDERSTOOD)

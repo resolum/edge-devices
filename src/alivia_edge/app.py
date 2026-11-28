@@ -170,7 +170,7 @@ def build_services(cfg: Config) -> Services:
     acl = AccessAntiCorruptionLayer(access)
     catalogs = CatalogService(acl, cfg.room_labels)
     bus: CommandBus = MqttBus(cfg.mqtt) if cfg.mqtt.enabled else SimulatedBus()
-    dispatcher = CommandDispatcher(bus, acl, SqliteCommandHistoryRepository())
+    dispatcher = CommandDispatcher(bus, acl, SqliteCommandHistoryRepository(), events)
 
     log.info("Cargando Vosk (%s)...", cfg.wake.model_path)
     vosk_model = load_vosk_model(cfg.resolve(cfg.wake.model_path))

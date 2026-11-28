@@ -5,9 +5,15 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 HELP_REQUESTED = "HELP_REQUESTED"
 LOW_BATTERY = "LOW_BATTERY"
+# Lo que se hizo en la casa (historial de la app); viajan por POST /api/v1/edge/events/batch.
+COMMAND_REQUESTED = "COMMAND_REQUESTED"
+COMMAND_RESULT = "COMMAND_RESULT"
+COMMAND_REJECTED = "COMMAND_REJECTED"
+URGENT_TYPES = frozenset({HELP_REQUESTED, LOW_BATTERY, "DEVICE_FAILURE"})
 
 # Frases que siempre son un pedido de ayuda.
 _ALWAYS = re.compile(
@@ -43,6 +49,15 @@ class EdgeEvent:
     battery_pct: int | None = None
     detail: str = ""
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    command_id: str | None = None  # une el pedido y el resultado de una misma orden
+    action: str | None = None  # open | close | on | off
+    result: str | None = None  # SUCCESS | FAILED | FAILED_TIMEOUT | REJECTED_UNAUTHORIZED...
+    occurred_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @property
+    def urgent(self) -> bool:
+        """Los urgentes avisan al familiar (POST /events); el resto solo se registra (POST /events/batch)."""
+        return self.type in URGENT_TYPES
 
     def to_json(self) -> dict:
         body: dict = {"eventId": self.event_id, "type": self.type}
@@ -52,6 +67,14 @@ class EdgeEvent:
             body["batteryPct"] = self.battery_pct
         if self.detail:
             body["detail"] = self.detail[:200]
+        if not self.urgent:
+            body["occurredAt"] = self.occurred_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if self.command_id:
+                body["commandId"] = self.command_id
+            if self.action:
+                body["action"] = self.action
+            if self.result:
+                body["result"] = self.result
         return body
 
 

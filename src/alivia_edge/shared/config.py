@@ -43,6 +43,7 @@ class BluetoothCfg:
 
 @dataclass
 class SpeakerCfg:
+    enabled: bool = True  # False: no sintetizar ni esperar audio; útil cuando el nodo no tiene parlante
     lead_ms: int = 300  # ráfaga inicial y adelanto máximo sobre tiempo real (anillo del ESP32 = 500 ms)
     chunk_bytes: int = 1920  # 60 ms; par y <= 2048
     tail_ms: int = 300  # se ignora el micrófono este tiempo tras playback_done
@@ -92,6 +93,7 @@ class SttCfg:
     initial_prompt: str = "Órdenes para la casa: abre la puerta, cierra la ventana, enciende la luz, apaga la luz."
     revision: str = ""  # commit/etiqueta del repositorio en Hugging Face (vacío = el último); fíjalo para no recibir cambios
     speech_hint: bool = True  # sesga a Whisper hacia los nombres reales de tus dispositivos y habitaciones
+    log_heard_phrases: bool = False  # diagnóstico: transcribe y registra toda frase, incluso sin palabra de activación
     vram_budget_mb: int = 0  # 0 = detectar; VRAM que puede usar Whisper (el resto es para el LLM)
 
 
@@ -124,6 +126,8 @@ class DialogCfg:
     answer_max_s: float = 6.0
     max_clarifications: int = 2
     exec_timeout_s: float = 5.0
+    confirm_commands: bool = True  # False: una orden clara tras la palabra de activación se ejecuta directamente
+    interactive_clarifications: bool = True  # False: no abrir una segunda escucha si la orden fue ambigua
     greetings: list[str] = field(default_factory=lambda: ["Dígame", "Sí, dígame", "¿Qué desea?", "Sí"])
 
 
@@ -232,6 +236,9 @@ def load_config(path: str | os.PathLike[str]) -> Config:
         raise ValueError("Falta el token: define [server].token o la variable ALIVIA_WS_TOKEN")
     if not cfg.backend.credential:
         cfg.backend.credential = os.environ.get("ALIVIA_EDGE_CREDENTIAL", "")
+    if not cfg.backend.credential:
+        from alivia_edge.shared.provisioning import stored_credential
+        cfg.backend.credential = stored_credential(str(cfg.resolve(cfg.database.path))) or ""
     if not cfg.backend.credential:
         raise ValueError("Falta la credencial del edge: define [backend].credential o la variable ALIVIA_EDGE_CREDENTIAL")
     if not cfg.backend.base_url.startswith(("http://", "https://")):

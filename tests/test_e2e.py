@@ -26,8 +26,9 @@ GREETINGS = {"Dígame", "Sí, dígame", "¿Qué desea?", "Sí"}
 async def harness():
     created = []
 
-    async def make(llm_script=(), stt_script=(), bus=None):
+    async def make(llm_script=(), stt_script=(), bus=None, *, confirm_commands=True):
         cfg = make_config()
+        cfg.dialog.confirm_commands = confirm_commands
         svc = make_services(cfg, llm_script=list(llm_script), stt_script=list(stt_script), bus=bus)
         server = EdgeServer(svc)
         await server.start()
@@ -77,6 +78,20 @@ async def test_one_breath_command_skips_greeting_and_strips_wake_name(harness):
     await node.wait_utterances(2)
     assert [a.device for a in bus.executed[0]] == ["door_10", "light_11", "window_12"]
     assert svc.tts.spoken[1].startswith("Listo. La puerta de la entrada quedó cerrada, la luz de la sala quedó apagada")
+
+
+async def test_clear_command_executes_directly_when_confirmation_is_disabled(harness):
+    bus = FakeBus()
+    _server, svc, node = await harness(
+        llm_script=[llm_json("ok", [("light_11", "encender")])],
+        stt_script=["Alivia, enciende la luz"],
+        bus=bus,
+        confirm_commands=False,
+    )
+    node.say(wake_and_command())
+    await node.wait_utterances(1)
+    assert bus.executed == [[Action("light_11", "encender")]]
+    assert svc.tts.spoken == ["Listo. La luz de la sala quedó encendida."]
 
 
 async def test_clarification_with_guess_then_no_then_new_order(harness):

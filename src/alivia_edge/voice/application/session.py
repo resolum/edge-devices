@@ -12,6 +12,7 @@ from alivia_edge.voice.infrastructure.audio.vad import Recorder
 from alivia_edge.voice.application.dialog import P_HELP_SENT, Dialog
 from alivia_edge.voice.domain.ports import MicStalled
 from alivia_edge.shared.domain.text_es import is_meaningful, strip_wake
+from alivia_edge.shared.logging_es import success
 from alivia_edge.voice.interfaces.protocol import BYTES_PER_MS
 from alivia_edge.app import Services
 from alivia_edge.voice.interfaces.transports.base import Link, LinkClosed
@@ -41,16 +42,29 @@ class DeviceSession:
         self._wake = svc.new_wake()
         self._yesno = svc.new_yesno()
         self._recorder = Recorder(svc.new_vad(), self.cfg.vad, self.cfg.audio.mic_stall_s)
+        self._phrase_recorder = Recorder(svc.new_vad(), self.cfg.vad, self.cfg.audio.mic_stall_s)
         self.speaker = SpeakerController(self.cfg.speaker, self._on_unmute)
 
         self._preroll: deque[bytes] = deque()
         self._preroll_len = 0
         self._preroll_max = int(self.cfg.audio.preroll_ms * BYTES_PER_MS)
         self._mic_q: asyncio.Queue[bytes] = asyncio.Queue()
+        self._phrase_q: asyncio.Queue[bytes] = asyncio.Queue()
+        self._phrase_task: asyncio.Task | None = None
         self._accepting = False
         self._conv: asyncio.Task | None = None
         self._last_mic_status = ""
+        self.battery_pct: int | None = None
         self.mic_frames = 0
+
+    @property
+    def connected(self) -> bool:
+        return self.link is not None and not self.link.closed
+
+    @property
+    def mic_status(self) -> str:
+        """Último estado del micrófono que informó el ESP32 (OK, SOLO_CEROS...)."""
+        return self._last_mic_status
 
     # ------------------------------------------------------------------ enlace
     def accept(self, link: Link) -> bool:
@@ -65,6 +79,8 @@ class DeviceSession:
         self.link = link
         self.speaker.attach(link)
         self._reset_idle()
+        if self.cfg.stt.log_heard_phrases:
+            self._start_phrase_logger()
         return True
 
     async def run_link(self, link: Link) -> None:
@@ -81,6 +97,7 @@ class DeviceSession:
             if self.link is link:
                 self.link = None
                 self.speaker.attach(None)
+                self._stop_phrase_logger()
                 self._cancel_conversation()
                 self._reset_idle()
 
@@ -93,6 +110,11 @@ class DeviceSession:
                 asyncio.get_running_loop().create_task(self._confirm_help())
             return
         if mtype == "telemetry":  # el nodo informa su batería
+            if msg.get("batteryPct") is not None:
+                try:
+                    self.battery_pct = int(msg.get("batteryPct"))
+                except (TypeError, ValueError):
+                    pass
             if alerts is not None and msg.get("batteryPct") is not None:
                 alerts.on_battery(self.mac, msg.get("batteryPct"))
             return
@@ -101,9 +123,13 @@ class DeviceSession:
         elif mtype == "audio_level":
             status = str(msg.get("status", ""))
             if status != self._last_mic_status:
-                (log.warning if status in BAD_MIC_STATES else log.info)(
-                    "[%s] micrófono: %s (rms %.1f dBFS)", self.device_id, status, float(msg.get("rmsDbfs", 0) or 0)
-                )
+                rms = float(msg.get("rmsDbfs", 0) or 0)
+                if status in BAD_MIC_STATES:
+                    log.warning("[%s] micrófono: %s (rms %.1f dBFS)", self.device_id, status, rms)
+                elif status == "OK":
+                    success(log, "[%s] micrófono escuchando correctamente (rms %.1f dBFS)", self.device_id, rms)
+                else:
+                    log.info("[%s] micrófono: %s (rms %.1f dBFS)", self.device_id, status, rms)
                 self._last_mic_status = status
         else:
             log.debug("[%s] mensaje %s", self.device_id, mtype)
@@ -124,6 +150,8 @@ class DeviceSession:
         self.mic_frames += 1
         if self.speaker.muted:  # anti-eco: no oírse a sí mismo
             return
+        if self.cfg.stt.log_heard_phrases:
+            self._phrase_q.put_nowait(chunk)
         if self._conv is not None:
             if self._accepting:
                 self._mic_q.put_nowait(chunk)
@@ -137,6 +165,49 @@ class DeviceSession:
             log.info("[%s] palabra de activación detectada", self.device_id)
             self._accepting = True  # desde ya: ningún cuadro entre el disparo y el inicio de la tarea se pierde
             self._conv = asyncio.get_running_loop().create_task(self._conversation(preroll))
+
+    def _start_phrase_logger(self) -> None:
+        self._stop_phrase_logger()
+        while not self._phrase_q.empty():
+            self._phrase_q.get_nowait()
+        self._phrase_task = asyncio.get_running_loop().create_task(self._log_heard_phrases())
+        log.info("[%s] registro diagnóstico de frases activado", self.device_id)
+
+    def _stop_phrase_logger(self) -> None:
+        task = self._phrase_task
+        self._phrase_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _phrase_get(self) -> bytes:
+        try:
+            return await asyncio.wait_for(self._phrase_q.get(), timeout=self.cfg.audio.mic_stall_s)
+        except asyncio.TimeoutError:
+            raise MicStalled("el nodo dejó de enviar audio") from None
+
+    async def _log_heard_phrases(self) -> None:
+        """Transcribe frases completas para diagnóstico sin interferir con el diálogo activo."""
+        try:
+            while True:
+                try:
+                    rec = await self._phrase_recorder.record(
+                        self._phrase_get,
+                        start_timeout_s=1.0,
+                        max_s=self.cfg.wake.capture_max_s,
+                        end_silence_ms=self.cfg.vad.end_silence_ms,
+                    )
+                except MicStalled:
+                    continue
+                if rec is None or self._conv is not None or self.speaker.muted:
+                    continue
+                prompt = self.svc.catalogs.current().speech_hint() if self.cfg.stt.speech_hint else None
+                text = await self.svc.stt.transcribe(rec.pcm, prompt=prompt or None)
+                if text:
+                    success(log, "[%s] persona dice: «%s»", self.device_id, text)
+                else:
+                    log.info("[%s] frase detectada sin palabras reconocibles", self.device_id)
+        except asyncio.CancelledError:
+            raise
 
     def _flush_mic(self) -> None:
         while not self._mic_q.empty():
@@ -169,8 +240,10 @@ class DeviceSession:
 
     # ------------------------------------------------------------------ DialogIO
     async def say(self, text: str) -> None:
-        self.state = State.SPEAKING
         log.info("[%s] dice: %s", self.device_id, text)
+        if not self.cfg.speaker.enabled:
+            return
+        self.state = State.SPEAKING
         pcm = await self.svc.tts.synth(text)
         await self.speaker.play(pcm)
         self.state = State.THINKING
@@ -194,7 +267,11 @@ class DeviceSession:
         t0 = time.monotonic()
         prompt = self.svc.catalogs.current().speech_hint() if self.svc.cfg.stt.speech_hint else None
         text = await self.svc.stt.transcribe(pcm, prompt=prompt or None)
-        log.info("[%s] Whisper (%.2fs): %r", self.device_id, time.monotonic() - t0, text)
+        elapsed = time.monotonic() - t0
+        if text:
+            success(log, "[%s] transcripción reconocida (%.2fs): «%s»", self.device_id, elapsed, text)
+        else:
+            log.info("[%s] transcripción sin palabras reconocibles (%.2fs)", self.device_id, elapsed)
         return text
 
     async def quick_yesno(self, pcm: bytes) -> str | None:

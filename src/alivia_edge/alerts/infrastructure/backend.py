@@ -1,4 +1,4 @@
-"""Cliente HTTP de POST /api/v1/edge/events (alivia-web-services)."""
+"""Cliente HTTP de POST /api/v1/edge/events y /api/v1/edge/events/batch (alivia-web-services)."""
 from __future__ import annotations
 
 import httpx
@@ -6,6 +6,7 @@ import httpx
 from alivia_edge.alerts.domain import EdgeEvent
 
 EVENTS_PATH = "/api/v1/edge/events"
+BATCH_PATH = "/api/v1/edge/events/batch"
 
 
 class RetryableError(Exception):
@@ -34,16 +35,39 @@ class HttpEventSender:
         await self._client.aclose()
 
     async def send(self, event: EdgeEvent) -> int:
-        """Entrega el evento; devuelve cuántos familiares se notificaron."""
-        try:
-            r = await self._client.post(EVENTS_PATH, json=event.to_json())
-        except httpx.HTTPError as exc:
-            raise RetryableError(f"red: {exc.__class__.__name__}") from exc
+        """Entrega el evento; devuelve cuántos familiares se notificaron (0 para los que solo se registran)."""
+        if not event.urgent:
+            return await self._send_in_batch(event)
+        r = await self._post(EVENTS_PATH, event.to_json())
         if r.status_code in (200, 201, 202):
             try:
                 return int(r.json().get("notified", 0))
             except (ValueError, AttributeError, TypeError):
                 return 0
+        self._raise_for(r)
+        return 0
+
+    async def _send_in_batch(self, event: EdgeEvent) -> int:
+        r = await self._post(BATCH_PATH, {"events": [event.to_json()]})
+        if r.status_code == 200:
+            try:
+                outcome = (r.json().get("results") or [{}])[0]
+            except (ValueError, AttributeError, TypeError, IndexError):
+                outcome = {}
+            if outcome.get("status") == "REJECTED":
+                raise RejectedError(f"evento rechazado: {outcome.get('reason')}")
+            return 0
+        self._raise_for(r)
+        return 0
+
+    async def _post(self, path: str, body: dict) -> httpx.Response:
+        try:
+            return await self._client.post(path, json=body)
+        except httpx.HTTPError as exc:
+            raise RetryableError(f"red: {exc.__class__.__name__}") from exc
+
+    @staticmethod
+    def _raise_for(r: httpx.Response) -> None:
         if r.status_code == 429 or r.status_code >= 500:
             try:
                 retry_after = float(r.headers.get("Retry-After", ""))
